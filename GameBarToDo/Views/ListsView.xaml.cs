@@ -1,10 +1,11 @@
 ﻿using GameBarToDo.ViewModels;
 using Microsoft.Gaming.XboxGameBar;
+using GameBarToDo.Models;
 using System;
 using Windows.System;
+using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Navigation;
-using Windows.ApplicationModel.Activation;
 
 namespace GameBarToDo.Views
 {
@@ -33,6 +34,26 @@ namespace GameBarToDo.Views
 
                 Widget_RequestedOpacityChanged(widget, null);
                 Widget_GameBarDisplayModeChanged(widget, null);
+            }
+            base.OnNavigatedTo(e);
+        }
+
+        protected override void OnNavigatedFrom(NavigationEventArgs e)
+        {
+            if (widget != null)
+            {
+                widget.SettingsClicked -= Widget_SettingsClicked;
+                widget.RequestedOpacityChanged -= Widget_RequestedOpacityChanged;
+                widget.GameBarDisplayModeChanged -= Widget_GameBarDisplayModeChanged;
+            }
+            base.OnNavigatedFrom(e);
+        }
+
+        private async void DeleteList_Click(object sender, RoutedEventArgs e)
+        {
+            if (((MenuFlyoutItem)sender).Tag is ListModel list)
+            {
+                await ViewModel.DeleteListAsync(list);
             }
         }
 
@@ -65,15 +86,13 @@ namespace GameBarToDo.Views
             await BackgroundGrid.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
                 // adjust the opacity of your background as appropriate
-                widget = sender;
-                BackgroundGrid.Opacity = widget.RequestedOpacity;
+                BackgroundGrid.Opacity = sender.RequestedOpacity;
             });
         }
 
         private async void Widget_SettingsClicked(XboxGameBarWidget sender, object args)
         {
-            //Changed to sender.Activate() from widget.Activate()
-            await widget.ActivateSettingsAsync();
+            await sender.ActivateSettingsAsync();
         }
     }
 }

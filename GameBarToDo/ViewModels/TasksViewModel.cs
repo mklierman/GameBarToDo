@@ -2,13 +2,13 @@
 using GameBarToDo.Models;
 using GameBarToDo.Views;
 using Microsoft.Gaming.XboxGameBar;
+using Microsoft.Data.Sqlite;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
-using Windows.UI.Xaml.Data;
-using System.Linq;
+using System.Threading.Tasks;
 
 namespace GameBarToDo.ViewModels
 {
@@ -16,57 +16,49 @@ namespace GameBarToDo.ViewModels
     {
         private string _listHeader;
         private string _newTaskName;
-        private string oldListHeader;
-        private string listHeaderPlaceholder;
         private ListModel _selectedList;
         private TaskModel _selectedTask;
         private ObservableCollection<TaskModel> _tasks;
         private XboxGameBarWidget _widget;
-        private readonly SQLiteHelper db = new SQLiteHelper();
-        private readonly Frame rootFrame = Window.Current.Content as Frame;
+        private readonly SQLiteHelper db;
+        private readonly Frame rootFrame;
 
-        public TasksViewModel()
+        public TasksViewModel() : this(new SQLiteHelper(), Window.Current.Content as Frame)
         {
+        }
+
+        internal TasksViewModel(SQLiteHelper db, Frame rootFrame)
+        {
+            this.db = db;
+            this.rootFrame = rootFrame;
             //Initialize the Relay Commands
             BackCommand = new RelayCommand(GoBack);
             NewTaskCommand = new RelayCommand<string>(AddNewTask);
-            DeleteTaskCommand = new RelayCommand<TaskModel>(DeleteTask);
-            TaskCheckedCommand = new RelayCommand<TaskModel>(UpdateTask);
         }
 
         public RelayCommand BackCommand { get; private set; }
         public RelayCommand<string> NewTaskCommand { get; set; }
-        public static RelayCommand<TaskModel> DeleteTaskCommand { get; private set; }
-        public static RelayCommand<TaskModel> TaskCheckedCommand { get; private set; }
 
         /// <summary>
         /// The header displayed at the top of the ListItemsView page
         /// </summary>
         public string ListHeader
         {
-            get
-            {
-                oldListHeader = _listHeader;
-                return _listHeader;
-            }
+            get => _listHeader;
             set
             {
-                if (_listHeader != null && _listHeader != value)
+                if (SelectedList != null && _listHeader != value)
                 {
                     if (db.RenameList(value, SelectedList.id))
                     {
+                        SelectedList.list_name = value;
                         Set(ref _listHeader, value);
                     }
                     else
                     {
-                        listHeaderPlaceholder = Guid.NewGuid().ToString();
-                        Set(ref listHeaderPlaceholder, oldListHeader);
+                        OnPropertyChanged(nameof(ListHeader));
                         ShowRenameListError(value);
                     }
-                }
-                else
-                {
-                    Set(ref _listHeader, value);
                 }
             }
         }
@@ -75,10 +67,10 @@ namespace GameBarToDo.ViewModels
         {
             ContentDialog listAlreadyExistsDialog = new ContentDialog
             {
-                Content = string.Format("A list by the name {0} already exists.", value),
+                Content = string.IsNullOrWhiteSpace(value) ? "Enter a list name." : "The list could not be renamed. Check that the name is available.",
                 CloseButtonText = "Ok"
             };
-            ContentDialogResult result = await listAlreadyExistsDialog.ShowAsync();
+            await listAlreadyExistsDialog.ShowAsync();
         }
 
         /// <summary>
@@ -102,7 +94,7 @@ namespace GameBarToDo.ViewModels
                 if (value != null)
                 {
                     GetTasks();
-                    ListHeader = value.list_name;
+                    Set(ref _listHeader, value.list_name, nameof(ListHeader));
                 }
             }
         }
@@ -122,9 +114,14 @@ namespace GameBarToDo.ViewModels
                     NoteModel note = db.GetNote(SelectedTask);
 
                     //If it doesn't have a note, create a blank one
-                    if (note.id < 1)
+                    if (note == null)
                     {
                         note = db.AddNewNoteToTable("", SelectedTask.id);
+                    }
+                    if (note == null)
+                    {
+                        GetTasks();
+                        return;
                     }
 
                     //Navigate to Note page
@@ -167,43 +164,125 @@ namespace GameBarToDo.ViewModels
             rootFrame.Navigate(typeof(ListsView), Widget);
         }
 
-        private void AddNewTask(string value)
+        private async void AddNewTask(string value)
         {
-            NewTaskName = "";
-            if (value != null && value.Trim().Length > 0)
+            if (SelectedList == null || string.IsNullOrWhiteSpace(value))
             {
-                db.AddNewTask(value, SelectedList.id);
-                Tasks.Add(db.GetSpecificTask(value));
+                return;
             }
+
+            try
+            {
+                TaskModel task = db.AddNewTask(value, SelectedList.id);
+                if (task != null)
+                {
+                    Tasks.Insert(GetTaskIndex(task), task);
+                    NewTaskName = "";
+                    return;
+                }
+            }
+            catch (SqliteException)
+            {
+            }
+
+            await ShowTaskErrorAsync("The task could not be added.");
         }
 
-        private void DeleteTask(TaskModel task)
+        public async Task DeleteTaskAsync(TaskModel task)
         {
-            db.DeleteTask(task);
-            Tasks.Remove(task);
+            try
+            {
+                if (db.DeleteTask(task))
+                {
+                    Tasks.Remove(task);
+                }
+                else
+                {
+                    GetTasks();
+                }
+            }
+            catch (SqliteException)
+            {
+                await ShowTaskErrorAsync("The task could not be deleted.");
+            }
         }
 
         private void GetTasks()
         {
-            Tasks = db.GetTasks(SelectedList);
+            Tasks = db.GetTasks(SelectedList) ?? new ObservableCollection<TaskModel>();
         }
 
-        private void UpdateTask(TaskModel task)
+        public async Task UpdateTaskAsync(TaskModel task, bool isComplete)
         {
-
-            db.UpdateTask(task);
-            Tasks.Remove(task);
-            ObservableCollection<TaskModel> updatedTasks = db.GetTasks(SelectedList);
-            TaskModel updatedTask = db.GetSpecificTask(task.id);
-            int newIndex = -1;
-            foreach (TaskModel t in updatedTasks)
+            int oldIndex = Tasks.IndexOf(task);
+            if (oldIndex < 0 || task.is_complete == isComplete)
             {
-                if (t.id == task.id)
+                return;
+            }
+
+            DateTime updatedAt = DateTime.UtcNow;
+            try
+            {
+                if (!db.UpdateTaskCompletion(task, isComplete, updatedAt))
                 {
-                    newIndex = updatedTasks.IndexOf(t);
+                    GetTasks();
+                    return;
                 }
             }
-            Tasks.Insert(newIndex, updatedTask);
+            catch (SqliteException)
+            {
+                await ShowTaskErrorAsync("The task could not be updated.");
+                return;
+            }
+
+            task.last_updated = updatedAt;
+            task.is_complete = isComplete;
+            int newIndex = GetTaskIndex(task);
+            if (newIndex != oldIndex)
+            {
+                Tasks.Move(oldIndex, newIndex);
+            }
+        }
+
+        private int GetTaskIndex(TaskModel task)
+        {
+            int index = 0;
+            foreach (TaskModel other in Tasks)
+            {
+                if (other == task)
+                {
+                    continue;
+                }
+                if (CompareTasks(other, task) >= 0)
+                {
+                    break;
+                }
+                index++;
+            }
+            return index;
+        }
+
+        private static int CompareTasks(TaskModel first, TaskModel second)
+        {
+            if (first.is_complete != second.is_complete)
+            {
+                return first.is_complete.CompareTo(second.is_complete);
+            }
+
+            int byDate = first.is_complete
+                ? second.last_updated.CompareTo(first.last_updated)
+                : first.created_date.CompareTo(second.created_date);
+            if (byDate != 0)
+            {
+                return byDate;
+            }
+            return first.is_complete ? second.id.CompareTo(first.id) : first.id.CompareTo(second.id);
+        }
+
+        private static async Task ShowTaskErrorAsync(string message)
+        {
+            var dialog = new ContentDialog { Content = message, CloseButtonText = "OK" };
+            await dialog.ShowAsync();
         }
     }
 }

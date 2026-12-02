@@ -8,7 +8,6 @@
     xmlns:i="using:Microsoft.Xaml.Interactivity"
     xmlns:lm="using:GameBarToDo.Models"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-    xmlns:vm="using:GameBarToDo.ViewModels"
     mc:Ignorable="d">
     <Grid>
         <Grid x:Name="BackgroundGrid" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" />
@@ -43,8 +42,8 @@
                                 <FlyoutBase.AttachedFlyout>
                                     <MenuFlyout>
                                         <MenuFlyoutItem
-                                            Command="{x:Bind vm:ListsViewModel.DeleteListCommand}"
-                                            CommandParameter="{Binding}"
+                                            Click="DeleteList_Click"
+                                            Tag="{Binding}"
                                             Text="Delete List">
                                             <MenuFlyoutItem.Icon>
                                                 <SymbolIcon Symbol="Delete" />

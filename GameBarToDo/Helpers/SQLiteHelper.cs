@@ -1,7 +1,8 @@
-﻿using GameBarToDo.Models;
+using GameBarToDo.Models;
 using Microsoft.Data.Sqlite;
 using System;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
 using Windows.Storage;
 
@@ -9,11 +10,20 @@ namespace GameBarToDo.Helpers
 {
     public class SQLiteHelper
     {
-        private readonly string dbpath = Path.Combine(ApplicationData.Current.LocalFolder.Path, "GameBarToDo.db");
+        private readonly string connectionString;
         private bool tablesCreated = false;
 
-        public SQLiteHelper()
+        public SQLiteHelper() : this(Path.Combine(ApplicationData.Current.LocalFolder.Path, "GameBarToDo.db"))
         {
+        }
+
+        public SQLiteHelper(string databasePath)
+        {
+            connectionString = new SqliteConnectionStringBuilder
+            {
+                DataSource = databasePath,
+                ForeignKeys = true
+            }.ToString();
             InitializeDatabase();
         }
 
@@ -25,15 +35,11 @@ namespace GameBarToDo.Helpers
         {
             try
             {
-                _ = ApplicationData.Current.LocalFolder.CreateFileAsync("GameBarToDo.db", CreationCollisionOption.OpenIfExists);
-                using (SqliteConnection db =
-                   new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
 
-                    string createTables = @"PRAGMA foreign_keys = ON;
-
-                    CREATE TABLE IF NOT EXISTS Lists (
+                    string createTables = @"CREATE TABLE IF NOT EXISTS Lists (
                     id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
                     list_name TEXT NOT NULL,
                     created_date DEFAULT CURRENT_TIMESTAMP,
@@ -57,11 +63,17 @@ namespace GameBarToDo.Helpers
                     created_date DEFAULT CURRENT_TIMESTAMP,
                     last_updated DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY(task_ID) REFERENCES Tasks(id)
-                    );";
+                    );
 
-                    SqliteCommand createTable = new SqliteCommand(createTables, db);
+                    CREATE INDEX IF NOT EXISTS IX_Tasks_Open ON Tasks(list_id, created_date, id) WHERE is_complete = 0;
+                    CREATE INDEX IF NOT EXISTS IX_Tasks_Completed ON Tasks(list_id, last_updated DESC, id DESC) WHERE is_complete = 1;
+                    CREATE INDEX IF NOT EXISTS IX_Tasks_List ON Tasks(list_id);
+                    CREATE INDEX IF NOT EXISTS IX_Notes_Task ON Notes(task_id);";
 
-                    createTable.ExecuteReader();
+                    using (SqliteCommand createTable = new SqliteCommand(createTables, db))
+                    {
+                        createTable.ExecuteNonQuery();
+                    }
                     tablesCreated = true;
                     return true;
                 }
@@ -78,7 +90,7 @@ namespace GameBarToDo.Helpers
             if (tablesCreated)
             {
                 using (SqliteConnection db =
-                   new SqliteConnection($"Filename={dbpath}"))
+                   new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string selectScript = "Select count(*) from Lists where list_name = @listName";
@@ -87,26 +99,6 @@ namespace GameBarToDo.Helpers
                     selectCommand.Parameters.AddWithValue("@listName", listName);
 
                     return (long)selectCommand.ExecuteScalar() == 1;
-                }
-            }
-            return false;
-        }
-
-        //Make sure we don't have repeat list IDs
-        private bool CheckIfListExistsByID(int listID)
-        {
-            if (tablesCreated)
-            {
-                using (SqliteConnection db =
-                   new SqliteConnection($"Filename={dbpath}"))
-                {
-                    db.Open();
-                    string selectScript = "Select count(*) from Lists where id = @listID";
-
-                    SqliteCommand selectCommand = new SqliteCommand(selectScript, db);
-                    selectCommand.Parameters.AddWithValue("@listID", listID);
-
-                    return Convert.ToInt32(selectCommand.ExecuteScalar()) == 1;
                 }
             }
             return false;
@@ -126,7 +118,7 @@ namespace GameBarToDo.Helpers
             else if (tablesCreated)
             {
                 using (SqliteConnection db =
-                   new SqliteConnection($"Filename={dbpath}"))
+                   new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string insertScript = "INSERT INTO Lists (list_name) VALUES (@listName)";
@@ -148,29 +140,39 @@ namespace GameBarToDo.Helpers
         /// </summary>
         /// <param name="taskName">Task to be added</param>
         /// <param name="listID">ListID for Task to be added to</param>
-        /// <returns>Success or failure message as string</returns>
-        public string AddNewTask(string taskName, int listID)
+        /// <returns>The inserted task, or null if no task was inserted.</returns>
+        public TaskModel AddNewTask(string taskName, int listID)
         {
-            if (CheckIfListExistsByID(listID) && taskName != null)
+            if (!tablesCreated || string.IsNullOrWhiteSpace(taskName))
             {
-                using (SqliteConnection db =
-                   new SqliteConnection($"Filename={dbpath}"))
-                {
-                    db.Open();
-                    string insertScript = "INSERT INTO Tasks (list_id, task_name, is_complete) VALUES (@listID, @taskName, 0)";
-
-                    SqliteCommand insertStuff = new SqliteCommand(insertScript, db);
-                    insertStuff.Parameters.AddWithValue("@taskName", taskName);
-                    insertStuff.Parameters.AddWithValue("@listID", listID);
-
-                    insertStuff.ExecuteNonQuery();
-
-                    return "Item Added";
-                }
+                return null;
             }
-            else
+
+            using (var db = new SqliteConnection(connectionString))
             {
-                return "That list doesn't exist.";
+                db.Open();
+                using (var transaction = db.BeginTransaction())
+                using (var command = db.CreateCommand())
+                {
+                    command.Transaction = transaction;
+                    command.CommandText = @"INSERT INTO Tasks (list_id, task_name, is_complete)
+                        SELECT id, @taskName, 0 FROM Lists WHERE id = @listID;";
+                    command.Parameters.AddWithValue("@taskName", taskName);
+                    command.Parameters.AddWithValue("@listID", listID);
+                    if (command.ExecuteNonQuery() == 0)
+                    {
+                        return null;
+                    }
+
+                    command.CommandText = "SELECT * FROM Tasks WHERE id = last_insert_rowid();";
+                    TaskModel task;
+                    using (var reader = command.ExecuteReader())
+                    {
+                        task = reader.Read() ? ReadTask(reader) : null;
+                    }
+                    transaction.Commit();
+                    return task;
+                }
             }
         }
 
@@ -185,17 +187,19 @@ namespace GameBarToDo.Helpers
             if (tablesCreated)
             {
                 using (SqliteConnection db =
-                   new SqliteConnection($"Filename={dbpath}"))
+                   new SqliteConnection(connectionString))
                 {
                     db.Open();
-                    string insertScript = "INSERT INTO Notes (task_id, note_text) VALUES (@taskID, @noteText)";
+                    string insertScript = @"INSERT INTO Notes (task_id, note_text)
+                        SELECT id, @noteText FROM Tasks WHERE id = @taskID
+                        AND NOT EXISTS (SELECT 1 FROM Notes WHERE task_id = @taskID);";
 
                     SqliteCommand insertStuff = new SqliteCommand(insertScript, db);
                     insertStuff.Parameters.AddWithValue("@taskID", taskID);
                     insertStuff.Parameters.AddWithValue("@noteText", noteText);
                     insertStuff.ExecuteNonQuery();
                 }
-                return GetNote(null, taskID);
+                return GetNote(taskID);
             }
             else
             {
@@ -211,7 +215,7 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string selectScript = "Select * from Lists;";
@@ -244,7 +248,7 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string selectScript = "Select * from Lists where list_name = @listName LIMIT 1;";
@@ -274,7 +278,7 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string selectScript = "Select * from Tasks where task_name = @taskName ORDER BY id desc LIMIT 1;";
@@ -308,10 +312,10 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
-                    string selectScript = "Select * from Tasks where id = @taskID ORDER BY id desc LIMIT 1;";
+                    string selectScript = "SELECT * FROM Tasks WHERE id = @taskID;";
                     SqliteCommand command = new SqliteCommand(selectScript, db);
 
                     command.Parameters.AddWithValue("@taskID", taskID);
@@ -342,49 +346,49 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (var db = new SqliteConnection(connectionString))
                 {
                     db.Open();
-                    string selectScript = "Select * from Tasks where list_id = @list_id and is_complete = 0 order by created_date asc;";
-                    SqliteCommand command = new SqliteCommand(selectScript, db);
-                    command.Parameters.AddWithValue("@list_id", listName.id);
-                    SqliteDataReader reader = command.ExecuteReader();
-                    ObservableCollection<TaskModel> result = new ObservableCollection<TaskModel>();
-                    while (reader.Read())
+                    using (var transaction = db.BeginTransaction(deferred: true))
+                    using (var command = db.CreateCommand())
                     {
-                        TaskModel listModel = new TaskModel
+                        command.Transaction = transaction;
+                        command.Parameters.AddWithValue("@list_id", listName.id);
+                        command.CommandText = @"SELECT * FROM Tasks WHERE list_id = @list_id AND is_complete = 0
+                            ORDER BY created_date, id;
+                            SELECT * FROM Tasks WHERE list_id = @list_id AND is_complete = 1
+                            ORDER BY last_updated DESC, id DESC;";
+                        var result = new ObservableCollection<TaskModel>();
+                        using (var reader = command.ExecuteReader())
                         {
-                            id = Convert.ToInt32(reader["id"]),
-                            task_name = Convert.ToString(reader["task_name"]),
-                            created_date = Convert.ToDateTime(reader["created_date"]),
-                            is_complete = Convert.ToBoolean(reader["is_complete"]),
-                            list_id = Convert.ToInt32(reader["list_id"]),
-                            last_updated = Convert.ToDateTime(reader["last_updated"])
-                        };
-                        result.Add(listModel);
+                            do
+                            {
+                                while (reader.Read())
+                                {
+                                    result.Add(ReadTask(reader));
+                                }
+                            }
+                            while (reader.NextResult());
+                        }
+                        transaction.Commit();
+                        return result;
                     }
-
-                    selectScript = "Select * from Tasks where list_id = @list_id and is_complete = 1 order by last_updated desc;";
-                    SqliteCommand command2 = new SqliteCommand(selectScript, db);
-                    command2.Parameters.AddWithValue("@list_id", listName.id);
-                    SqliteDataReader reader2 = command2.ExecuteReader();
-                    while (reader2.Read())
-                    {
-                        TaskModel listModel = new TaskModel
-                        {
-                            id = Convert.ToInt32(reader2["id"]),
-                            task_name = Convert.ToString(reader2["task_name"]),
-                            created_date = Convert.ToDateTime(reader2["created_date"]),
-                            is_complete = Convert.ToBoolean(reader2["is_complete"]),
-                            list_id = Convert.ToInt32(reader2["list_id"]),
-                            last_updated = Convert.ToDateTime(reader2["last_updated"])
-                        };
-                        result.Add(listModel);
-                    }
-                    return result;
                 }
             }
             return null;
+        }
+
+        private static TaskModel ReadTask(SqliteDataReader reader)
+        {
+            return new TaskModel
+            {
+                id = Convert.ToInt32(reader["id"]),
+                task_name = Convert.ToString(reader["task_name"]),
+                created_date = Convert.ToDateTime(reader["created_date"], CultureInfo.InvariantCulture),
+                is_complete = Convert.ToBoolean(reader["is_complete"]),
+                list_id = Convert.ToInt32(reader["list_id"]),
+                last_updated = Convert.ToDateTime(reader["last_updated"], CultureInfo.InvariantCulture)
+            };
         }
 
         /// <summary>
@@ -395,23 +399,21 @@ namespace GameBarToDo.Helpers
         /// <returns>A NoteModel object</returns>
         public NoteModel GetNote(TaskModel taskName, int taskID = -1)
         {
+            return GetNote(taskID >= 0 ? taskID : taskName?.id ?? -1);
+        }
+
+        private NoteModel GetNote(int taskID)
+        {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
-                    string selectScript = "Select * from Notes where task_id = @task_id;";
+                    string selectScript = "SELECT * FROM Notes WHERE task_id = @task_id ORDER BY id DESC LIMIT 1;";
                     SqliteCommand command = new SqliteCommand(selectScript, db);
-                    if (taskID < 0)
-                    {
-                        command.Parameters.AddWithValue("@task_id", taskName.id);
-                    }
-                    else
-                    {
-                        command.Parameters.AddWithValue("@task_id", taskID);
-                    }
+                    command.Parameters.AddWithValue("@task_id", taskID);
                     SqliteDataReader reader = command.ExecuteReader();
-                    NoteModel result = new NoteModel();
+                    NoteModel result = null;
                     while (reader.Read())
                     {
                         NoteModel noteModel = new NoteModel
@@ -437,16 +439,15 @@ namespace GameBarToDo.Helpers
         /// <returns>True or False</returns>
         public bool RenameList(string newListName, int ListID)
         {
-            if (tablesCreated)
+            if (tablesCreated && !string.IsNullOrWhiteSpace(newListName))
             {
-                if (CheckIfListExistsByName(newListName))
-                {
-                    return false;
-                }
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
-                    string updateScript = "UPDATE Lists set list_name = @new_name, last_updated = CURRENT_TIMESTAMP where id = @id; ";
+                    string updateScript = @"UPDATE Lists SET list_name = @new_name, last_updated = CURRENT_TIMESTAMP
+                        WHERE id = @id AND NOT EXISTS (
+                            SELECT 1 FROM Lists WHERE list_name = @new_name AND id <> @id
+                        );";
                     SqliteCommand command = new SqliteCommand(updateScript, db);
                     command.Parameters.AddWithValue("@new_name", newListName);
                     command.Parameters.AddWithValue("@id", ListID);
@@ -460,7 +461,7 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string updateScript = "Update Lists set list_name = @new_name where id = @id;";
@@ -474,23 +475,26 @@ namespace GameBarToDo.Helpers
         }
 
         /// <summary>
-        /// Renames a Task or marks it complete
+        /// Saves the completion state for a Task in the specified list.
         /// </summary>
-        /// <param name="taskModel">The Taskmodel object to be renamed or marked complete</param>
-        /// <returns>True or False</returns>
-        public bool UpdateTask(TaskModel taskModel)
+        public bool UpdateTaskCompletion(TaskModel task, bool isComplete, DateTime updatedAtUtc)
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
-                    string updateScript = "Update Tasks set task_name = @new_name, is_complete = @is_complete, last_updated = CURRENT_TIMESTAMP where id = @id;";
-                    SqliteCommand command = new SqliteCommand(updateScript, db);
-                    command.Parameters.AddWithValue("@new_name", taskModel.task_name);
-                    command.Parameters.AddWithValue("@is_complete", taskModel.is_complete);
-                    command.Parameters.AddWithValue("@id", taskModel.id);
-                    return Convert.ToBoolean(command.ExecuteNonQuery());
+                    const string sql = @"UPDATE Tasks SET is_complete = @is_complete, last_updated = @updated_at
+                        WHERE id = @id AND list_id = @list_id;";
+                    using (var command = new SqliteCommand(sql, db))
+                    {
+                        command.Parameters.AddWithValue("@is_complete", isComplete);
+                        command.Parameters.AddWithValue("@updated_at",
+                            updatedAtUtc.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture));
+                        command.Parameters.AddWithValue("@id", task.id);
+                        command.Parameters.AddWithValue("@list_id", task.list_id);
+                        return command.ExecuteNonQuery() == 1;
+                    }
                 }
             }
             return false;
@@ -505,7 +509,7 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string updateScript = "UPDATE Tasks set task_name = @new_name where id = @TaskID; ";
@@ -528,7 +532,7 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string updateScript = "UPDATE Notes SET note_text = @note_text, last_updated = CURRENT_TIMESTAMP where task_id = @TaskID; ";
@@ -543,19 +547,10 @@ namespace GameBarToDo.Helpers
 
         public bool DeleteList(ListModel listModel)
         {
-            if (tablesCreated)
-            {
-                DeleteAllTasks(listModel);
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
-                {
-                    db.Open();
-                    string deleteScript = "Delete from Lists where id = @id;";
-                    SqliteCommand command = new SqliteCommand(deleteScript, db);
-                    command.Parameters.AddWithValue("@id", listModel.id);
-                    return Convert.ToBoolean(command.ExecuteNonQuery());
-                }
-            }
-            return false;
+            return DeleteWithChildren(listModel.id,
+                @"DELETE FROM Notes WHERE task_id IN (SELECT id FROM Tasks WHERE list_id = @id);
+                  DELETE FROM Tasks WHERE list_id = @id;",
+                "DELETE FROM Lists WHERE id = @id;");
         }
 
         /// <summary>
@@ -565,19 +560,8 @@ namespace GameBarToDo.Helpers
         /// <returns>Success bool</returns>
         public bool DeleteTask(TaskModel taskModel)
         {
-            if (tablesCreated)
-            {
-                DeleteAllTaskNotes(null, taskModel);
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
-                {
-                    db.Open();
-                    string deleteScript = "Delete from Tasks where id = @id;";
-                    SqliteCommand command = new SqliteCommand(deleteScript, db);
-                    command.Parameters.AddWithValue("@id", taskModel.id);
-                    return Convert.ToBoolean(command.ExecuteNonQuery());
-                }
-            }
-            return false;
+            return DeleteWithChildren(taskModel.id, "DELETE FROM Notes WHERE task_id = @id;",
+                "DELETE FROM Tasks WHERE id = @id;");
         }
 
         /// <summary>
@@ -589,7 +573,7 @@ namespace GameBarToDo.Helpers
         {
             if (tablesCreated)
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                using (SqliteConnection db = new SqliteConnection(connectionString))
                 {
                     db.Open();
                     string deleteScript = "Delete from Notes where id = @id;";
@@ -601,54 +585,31 @@ namespace GameBarToDo.Helpers
             return false;
         }
 
-        //Deletes all Tasks within a list. Needed when trying to delete a list
-        private void DeleteAllTasks(ListModel listModel)
+        private bool DeleteWithChildren(int id, string deleteChildren, string deleteParent)
         {
-            if (tablesCreated)
+            if (!tablesCreated)
             {
-                DeleteAllTaskNotes(listModel);
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
-                {
-                    db.Open();
-                    string deleteScript = "Delete from Tasks where list_id = @id;";
-                    SqliteCommand command = new SqliteCommand(deleteScript, db);
-                    command.Parameters.AddWithValue("@id", listModel.id);
-                    command.ExecuteNonQuery();
-                }
+                return false;
             }
-        }
 
-        //Deletes all notes for a Task or for all Tasks in a list
-        private void DeleteAllTaskNotes(ListModel listModel = null, TaskModel taskModel = null)
-        {
-            if (tablesCreated)
+            using (var db = new SqliteConnection(connectionString))
             {
-                using (SqliteConnection db = new SqliteConnection($"Filename={dbpath}"))
+                db.Open();
+                using (var transaction = db.BeginTransaction())
+                using (var command = db.CreateCommand())
                 {
-                    db.Open();
-                    string deleteScript = "";
-
-                    if (listModel != null)
-                    {
-                        deleteScript = "DELETE FROM Notes WHERE task_id IN (SELECT id FROM Tasks WHERE list_id = @id);";
-                    }
-                    else if (taskModel != null)
-                    {
-                        deleteScript = "DELETE FROM Notes WHERE task_id = @id;";
-                    }
-
-                    SqliteCommand command = new SqliteCommand(deleteScript, db);
-
-                    if (listModel != null)
-                    {
-                        command.Parameters.AddWithValue("@id", listModel.id);
-                    }
-                    else if (taskModel != null)
-                    {
-                        command.Parameters.AddWithValue("@id", taskModel.id);
-                    }
-
+                    command.Transaction = transaction;
+                    command.Parameters.AddWithValue("@id", id);
+                    command.CommandText = deleteChildren;
                     command.ExecuteNonQuery();
+                    command.CommandText = deleteParent;
+                    if (command.ExecuteNonQuery() != 1)
+                    {
+                        return false;
+                    }
+
+                    transaction.Commit();
+                    return true;
                 }
             }
         }

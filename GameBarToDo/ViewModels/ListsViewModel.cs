@@ -2,10 +2,12 @@
 using GameBarToDo.Models;
 using GameBarToDo.Views;
 using Microsoft.Gaming.XboxGameBar;
+using Microsoft.Data.Sqlite;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 
@@ -22,12 +24,10 @@ namespace GameBarToDo.ViewModels
 
         public ListsViewModel()
         {
-            DeleteListCommand = new RelayCommand<ListModel>(DeleteList);
             NewListCommand = new RelayCommand<string>(AddNewList);
             LoadUserLists();
         }
 
-        public static RelayCommand<ListModel> DeleteListCommand { get; private set; }
         public RelayCommand<string> NewListCommand { get; set; }
 
         /// <summary>
@@ -109,7 +109,7 @@ namespace GameBarToDo.ViewModels
         /// Delete a List
         /// </summary>
         /// <param name="list">The List to be deleted</param>
-        private async void DeleteList(ListModel list)
+        public async Task DeleteListAsync(ListModel list)
         {
             ContentDialog deleteConfirmationDialog = new ContentDialog
             {
@@ -123,13 +123,22 @@ namespace GameBarToDo.ViewModels
 
             if (result == ContentDialogResult.Primary)
             {
-                db.DeleteList(list);
-                UserLists.Remove(list);
-            }
-            else
-            {
-                // The user clicked the CloseButton, pressed ESC, Gamepad B, or the system back button.
-                // Do nothing.
+                try
+                {
+                    if (db.DeleteList(list))
+                    {
+                        UserLists.Remove(list);
+                    }
+                    else
+                    {
+                        LoadUserLists();
+                    }
+                }
+                catch (SqliteException)
+                {
+                    var dialog = new ContentDialog { Content = "The list could not be deleted.", CloseButtonText = "OK" };
+                    await dialog.ShowAsync();
+                }
             }
         }
 
@@ -138,7 +147,7 @@ namespace GameBarToDo.ViewModels
         /// </summary>
         private void LoadUserLists()
         {
-            UserLists = db.GetUserLists();
+            UserLists = db.GetUserLists() ?? new ObservableCollection<ListModel>();
         }
     }
 }
